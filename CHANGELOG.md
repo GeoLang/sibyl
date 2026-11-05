@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- 2026-11-04: **token checks moved to `platform-auth`.** Token verification
+  now uses the shared crate. These signed tokens used to pass and now answer
+  401: one whose `name` is a number, boolean, array or object, one with a
+  fractional `exp`, one with a non-string `aud`, and one with a `token_use`,
+  `agora_use` or `geolang_use` claim set to null.
 - 2026-09-24: **per-user monthly token allowance.** One person with many
   accounts could spend the shared `SIBYL_MONTHLY_SPEND_LIMIT_USD` on daily
   allowances alone and stop chat for everyone until the next month.

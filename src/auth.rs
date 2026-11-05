@@ -2,8 +2,6 @@
 //!
 //! Platform JWTs are HS256 over `{sub, exp, ...}`, the shape ptolemy mints and
 //! every other service validates, so one `PLATFORM_JWT_SECRET` covers sibyl too.
-//! The tokens carry no `aud`, which is why this validates with
-//! `Validation::default()` like the rest of the platform.
 //!
 //! The verified `sub` is the session owner. With no secret there is no owner and
 //! every session is reachable by anyone who can reach the port, which takes
@@ -13,8 +11,7 @@ use anyhow::{Result, bail};
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use jsonwebtoken::{DecodingKey, Validation, decode};
-use serde::Deserialize;
+use platform_auth::{TokenAuthority, verify_token};
 use serde_json::json;
 
 pub const SECRET_ENV: &str = "PLATFORM_JWT_SECRET";
@@ -26,21 +23,6 @@ const TRUTHY: [&str; 4] = ["1", "true", "yes", "on"];
 
 pub fn truthy(value: Option<String>) -> bool {
     value.is_some_and(|value| TRUTHY.contains(&value.trim().to_ascii_lowercase().as_str()))
-}
-
-/// markers for a token scoped to one door of another service: geolang's short
-/// tool credential and its `/mcp` door, agora's sensor feed
-#[derive(Deserialize)]
-struct TokenClaims {
-    sub: String,
-    #[serde(default)]
-    token_use: Option<String>,
-    #[serde(default)]
-    geolang_use: Option<String>,
-    #[serde(default)]
-    agora_use: Option<String>,
-    #[serde(default)]
-    role: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,11 +55,10 @@ impl IntoResponse for AuthError {
 }
 
 pub enum Auth {
-    Platform(DecodingKey),
+    Platform(String),
     Unauthenticated,
 }
 
-/// the key never reaches a formatter
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -90,7 +71,7 @@ impl std::fmt::Debug for Auth {
 impl Auth {
     pub fn new(secret: Option<String>, allow_unauthenticated: bool) -> Result<Self> {
         match secret {
-            Some(secret) => Ok(Self::Platform(DecodingKey::from_secret(secret.as_bytes()))),
+            Some(secret) => Ok(Self::Platform(secret)),
             None if allow_unauthenticated => Ok(Self::Unauthenticated),
             None => bail!(
                 "{SECRET_ENV} is not set. Set it to the shared platform secret, or set \
@@ -107,39 +88,38 @@ impl Auth {
     /// the subject a request acts as. None is the whole population when the
     /// gate is off, not "some caller with no name"
     pub fn subject(&self, token: Option<&str>) -> Result<Option<String>, AuthError> {
-        let key = match self {
+        let secret = match self {
             Self::Unauthenticated => return Ok(None),
-            Self::Platform(key) => key,
+            Self::Platform(secret) => secret,
         };
-        Ok(Some(verified_claims(key, token)?.sub))
+        let (subject, _role) = platform_subject_and_role(secret, token)?;
+        Ok(Some(subject))
     }
 
     pub fn require_admin(&self, token: Option<&str>) -> Result<(), AuthError> {
-        let key = match self {
+        let secret = match self {
             Self::Unauthenticated => return Ok(()),
-            Self::Platform(key) => key,
+            Self::Platform(secret) => secret,
         };
-        if verified_claims(key, token)?.role.as_deref() != Some(ADMIN_ROLE) {
+        let (_subject, role) = platform_subject_and_role(secret, token)?;
+        if role.as_deref() != Some(ADMIN_ROLE) {
             return Err(AuthError::NotAdmin);
         }
         Ok(())
     }
 }
 
-fn verified_claims(key: &DecodingKey, token: Option<&str>) -> Result<TokenClaims, AuthError> {
+fn platform_subject_and_role(
+    secret: &str,
+    token: Option<&str>,
+) -> Result<(String, Option<String>), AuthError> {
     let token = token.ok_or(AuthError::Missing)?;
-    let claims = decode::<TokenClaims>(token, key, &Validation::default())
-        .map_err(|_| AuthError::Invalid)?
-        .claims;
-    if claims.sub.is_empty() {
-        return Err(AuthError::Invalid);
+    let verified = verify_token(token, secret).map_err(|_| AuthError::Invalid)?;
+    match verified.authority {
+        TokenAuthority::Platform { role } => Ok((verified.sub, role)),
+        // geolang's executor runs caller-written code with tool tokens
+        TokenAuthority::Tool { .. } => Err(AuthError::Invalid),
     }
-    // a token minted for another service's door is not a session bearer,
-    // and the executor holds the tool ones
-    if claims.token_use.is_some() || claims.geolang_use.is_some() || claims.agora_use.is_some() {
-        return Err(AuthError::Invalid);
-    }
-    Ok(claims)
 }
 
 pub fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -205,6 +185,15 @@ mod tests {
             Err(AuthError::Invalid)
         );
         assert_eq!(Auth::new(None, true).unwrap().require_admin(None), Ok(()));
+    }
+
+    #[test]
+    fn a_non_string_role_is_an_invalid_token() {
+        let numeric_role = signed(json!({ "sub": "user-1", "exp": 3_000_000_000i64, "role": 7 }));
+        assert_eq!(
+            platform().require_admin(Some(&numeric_role)),
+            Err(AuthError::Invalid)
+        );
     }
 
     fn platform() -> Auth {

@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- 2026-12-17: **crates with security advisories are updated**, among them
+  rustls, which model calls use, and the bundled SQLite. CI now fails on a new
+  advisory. Building needs Rust 1.89.
 - 2026-11-04: **token checks moved to `platform-auth`.** Token verification
   now uses the shared crate. These signed tokens used to pass and now answer
   401: one whose `name` is a number, boolean, array or object, one with a

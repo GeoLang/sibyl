@@ -56,6 +56,18 @@ All notable changes to this project will be documented in this file.
   They now answer 403 to anything but an `admin` bearer, and moving a
   provider to a new base drops its stored key.
 
+### Fixed
+
+- 2026-12-17: a plan of about 30 steps opened no plan panel, so it could not be
+  approved. Tool results over 20000 characters were cut before the viewer got
+  them. Only the copy the model reads is cut now.
+- 2026-12-17: a reply whose connection closed early was shown as a finished
+  answer, with part of the text or none. The run now ends with an error. A reply
+  cut off by `SIBYL_MAX_TOKENS` ends with a notice.
+- 2026-12-17: a model call that was stopped or failed partway was charged for its
+  input only. The output streamed so far now counts in the monthly spend and in
+  the user's daily and monthly tokens.
+
 ### Changed
 
 - 2026-09-16: two README corrections. The API section said `/models`, `/model`

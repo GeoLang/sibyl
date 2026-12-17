@@ -21,7 +21,7 @@ use tracing::warn;
 use crate::AppState;
 use crate::daily_limits::UserTokens;
 use crate::db::{Db, MAX_LOADED_HISTORY_MESSAGES, NewMessage, StoredMessage};
-use crate::llm::{ChatMessage, Client, ToolCall, Turn, estimated_tokens};
+use crate::llm::{CUT_REPLY_NOTICE, ChatMessage, Client, ToolCall, Turn, estimated_tokens};
 use crate::sessions::{ApiError, ensure_message_fits};
 use crate::tools::UserToken;
 
@@ -361,12 +361,12 @@ where
         })
         .await;
         let result = execute(call.function.name.clone(), call.function.arguments.clone()).await;
-        let result = truncate_tool_output(&result);
         sink.send(Event::ToolReturn {
             name: call.function.name.clone(),
             content: result.clone(),
         })
         .await;
+        let result = truncate_tool_output(&result);
         db.append_message(
             session_id,
             &NewMessage::tool(call.id.clone(), call.function.name.clone(), result.clone()),
@@ -415,7 +415,9 @@ async fn summarize_with_model(
         ChatMessage::user(flatten_for_summary(&older)),
     ];
     let turn = client.chat(&messages, &[], user_tokens).await?;
-    turn.text.context("summarizer returned no text")
+    turn.text
+        .filter(|text| text != CUT_REPLY_NOTICE)
+        .context("summarizer returned no text")
 }
 
 /// everything one run needs that is not a call out to the model or a tool
@@ -1398,6 +1400,48 @@ mod tests {
         // the stored tool calls must replay as valid request messages
         let replayed = to_chat_message(&stored[0]);
         assert_eq!(replayed.tool_calls.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_long_tool_result_is_cut_in_the_history_and_whole_in_the_event() {
+        let temp = TempDb::new();
+        let session = temp.db.create_session("chat", None).unwrap();
+        let turn = Turn {
+            text: None,
+            tool_calls: vec![call("c1", "plan_workflow", "{}")],
+        };
+        let steps = "x".repeat(MAX_TOOL_OUTPUT_CHARS);
+        let plan = format!("30 steps\n__PLAN__:{{\"steps\":\"{steps}\"}}");
+
+        let (sink, rx) = sink_and_events();
+        execute_turn(
+            &temp.db,
+            &session.id,
+            &turn,
+            |_name, _args| {
+                let plan = plan.clone();
+                async move { plan }
+            },
+            &sink,
+            &mut RepeatGuard::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            drain(sink, rx).await[1],
+            Event::ToolReturn {
+                name: "plan_workflow".into(),
+                content: plan.clone()
+            }
+        );
+        let stored = temp.db.messages_after(&session.id, 0).unwrap();
+        let content = stored[1].content.as_deref().unwrap();
+        assert!(content.ends_with("\n[truncated]"));
+        assert_eq!(
+            content.chars().count(),
+            MAX_TOOL_OUTPUT_CHARS + "\n[truncated]".len()
+        );
     }
 
     #[tokio::test]

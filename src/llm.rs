@@ -4,12 +4,18 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_stream::StreamExt;
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::daily_limits::UserTokens;
-use crate::spend::SpendCap;
+use crate::daily_limits::{TokenCharge, UserTokens};
+use crate::spend::{Charge, SpendCap};
 
 const ESTIMATED_BYTES_PER_TOKEN: usize = 4;
+
+const LENGTH_FINISH_REASON: &str = "length";
+pub const CUT_REPLY_NOTICE: &str = "[This reply was cut off at the model's length limit.]";
+pub const UNFINISHED_REPLY_MESSAGE: &str =
+    "The connection to the model closed before its reply was complete. Try again.";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FunctionCall {
@@ -112,6 +118,8 @@ struct StreamChunk {
 struct StreamChoice {
     #[serde(default)]
     delta: Delta,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 /// one streamed slice of the assistant message. llama-server sends `content` as
@@ -163,6 +171,7 @@ pub struct StreamAccumulator {
     reasoning: String,
     calls: Vec<PartialCall>,
     usage: Option<Usage>,
+    finish_reason: Option<String>,
 }
 
 impl StreamAccumulator {
@@ -190,6 +199,9 @@ impl StreamAccumulator {
         }
         for choice in chunk.choices {
             self.apply(choice.delta)?;
+            if choice.finish_reason.is_some() {
+                self.finish_reason = choice.finish_reason;
+            }
         }
         Ok(true)
     }
@@ -228,11 +240,23 @@ impl StreamAccumulator {
         Ok(())
     }
 
-    pub fn usage(&self) -> Option<Usage> {
-        self.usage
+    fn usage_or_estimate(&self, estimated_input_tokens: u64) -> Usage {
+        self.usage.unwrap_or_else(|| {
+            let call_bytes: usize = self
+                .calls
+                .iter()
+                .map(|call| call.name.len() + call.arguments.len())
+                .sum();
+            let received_bytes = self.content.len() + self.reasoning.len() + call_bytes;
+            Usage {
+                prompt_tokens: estimated_input_tokens,
+                completion_tokens: (received_bytes / ESTIMATED_BYTES_PER_TOKEN) as u64,
+            }
+        })
     }
 
     pub fn finish(self) -> Turn {
+        let cut_at_length_limit = self.finish_reason.as_deref() == Some(LENGTH_FINISH_REASON);
         let tool_calls: Vec<ToolCall> = self
             .calls
             .into_iter()
@@ -258,7 +282,43 @@ impl StreamAccumulator {
             None if tool_calls.is_empty() => non_blank(self.reasoning),
             None => None,
         };
+        let text = match text {
+            Some(text) if cut_at_length_limit => Some(format!("{text}\n\n{CUT_REPLY_NOTICE}")),
+            None if cut_at_length_limit => Some(CUT_REPLY_NOTICE.to_string()),
+            text => text,
+        };
         Turn { text, tool_calls }
+    }
+}
+
+struct ChargedCall<'a> {
+    client: &'a Client,
+    user_tokens: Option<&'a UserTokens>,
+    token_charge: Option<TokenCharge>,
+    spend_charge: Option<Charge>,
+    estimated_input_tokens: u64,
+    reply: StreamAccumulator,
+}
+
+impl ChargedCall<'_> {
+    fn settle(&mut self) -> Result<()> {
+        let usage = self.reply.usage_or_estimate(self.estimated_input_tokens);
+        if let (Some(tokens), Some(charge)) = (self.user_tokens, self.token_charge.take()) {
+            tokens.settle(charge, usage)?;
+        }
+        if let (Some(cap), Some(charge)) = (&self.client.spend_cap, self.spend_charge.take()) {
+            cap.settle(&self.client.model, charge, usage)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ChargedCall<'_> {
+    fn drop(&mut self) {
+        // tokio drops an aborted run at its last await, so nothing after the stream runs
+        if let Err(err) = self.settle() {
+            warn!("could not settle a model call: {err:#}");
+        }
     }
 }
 
@@ -332,11 +392,19 @@ impl Client {
         let token_charge = user_tokens
             .map(|tokens| tokens.charge_estimate(estimated_input_tokens))
             .transpose()?;
-        let charge = self
+        let spend_charge = self
             .spend_cap
             .as_ref()
             .map(|cap| cap.charge_estimate(&self.model, estimated_input_tokens))
             .transpose()?;
+        let mut call = ChargedCall {
+            client: self,
+            user_tokens,
+            token_charge,
+            spend_charge,
+            estimated_input_tokens,
+            reply: StreamAccumulator::default(),
+        };
         let mut request = self
             .http
             .post(format!("{}/chat/completions", self.api_base))
@@ -348,14 +416,9 @@ impl Client {
             Ok(response) => response,
             Err(err) => bail!("{}", explain_transport(&err, self.api_key.is_none())),
         };
-        let (turn, usage) = self.stream_turn(response).await?;
-        if let (Some(tokens), Some(charge), Some(usage)) = (user_tokens, token_charge, usage) {
-            tokens.settle(charge, usage)?;
-        }
-        if let (Some(cap), Some(charge), Some(usage)) = (&self.spend_cap, charge, usage) {
-            cap.settle(&self.model, charge, usage)?;
-        }
-        Ok(turn)
+        read_reply(response, &mut call.reply).await?;
+        call.settle()?;
+        Ok(std::mem::take(&mut call.reply).finish())
     }
 
     fn body(
@@ -385,34 +448,34 @@ impl Client {
         }
         body
     }
+}
 
-    async fn stream_turn(&self, response: reqwest::Response) -> Result<(Turn, Option<Usage>)> {
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            bail!("model returned {status}: {}", text.trim());
-        }
-
-        let mut stream = std::pin::pin!(response.bytes_stream());
-        let mut accumulator = StreamAccumulator::default();
-        let mut buffer: Vec<u8> = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            buffer.extend_from_slice(&chunk.context("reading the model stream")?);
-            if buffer.len() > MAX_STREAM_LINE_BYTES {
-                bail!("model streamed an oversized line");
-            }
-            while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = buffer.drain(..=end).collect();
-                // a full line is complete json, so lossy decoding cannot split a char
-                if !accumulator.push(&String::from_utf8_lossy(&line))? {
-                    let usage = accumulator.usage();
-                    return Ok((accumulator.finish(), usage));
-                }
-            }
-        }
-        let usage = accumulator.usage();
-        Ok((accumulator.finish(), usage))
+async fn read_reply(response: reqwest::Response, reply: &mut StreamAccumulator) -> Result<()> {
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        bail!("model returned {status}: {}", text.trim());
     }
+
+    let mut stream = std::pin::pin!(response.bytes_stream());
+    let mut buffer: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        buffer.extend_from_slice(&chunk.context("reading the model stream")?);
+        if buffer.len() > MAX_STREAM_LINE_BYTES {
+            bail!("model streamed an oversized line");
+        }
+        while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=end).collect();
+            // a full line is complete json, so lossy decoding cannot split a char
+            if !reply.push(&String::from_utf8_lossy(&line))? {
+                return Ok(());
+            }
+        }
+    }
+    if reply.finish_reason.is_none() {
+        bail!(UNFINISHED_REPLY_MESSAGE);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -432,9 +495,13 @@ mod tests {
     }
 
     fn capped_client(cap: Arc<SpendCap>) -> Client {
+        capped_client_at("http://127.0.0.1:1/v1".into(), cap)
+    }
+
+    fn capped_client_at(api_base: String, cap: Arc<SpendCap>) -> Client {
         Client::new(
             reqwest::Client::new(),
-            "http://127.0.0.1:1/v1".into(),
+            api_base,
             Some("key".into()),
             crate::spend::testing::MODEL.into(),
             None,
@@ -525,6 +592,102 @@ mod tests {
         assert!(used >= 1_000, "charged {used}");
     }
 
+    const FOUR_HUNDRED_BYTES_AS_TOKENS: u64 = 100;
+    const CLOSE_ENOUGH: f64 = 1e-12;
+
+    fn content_line(content: &str) -> String {
+        format!(r#"data: {{"choices":[{{"index":0,"delta":{{"content":"{content}"}}}}]}}"#)
+    }
+
+    async fn model_streaming(lines: Vec<String>) -> String {
+        let body = lines.join("\n") + "\n";
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move || {
+                let body = body.clone();
+                async move { body }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_stops_early_fails_and_pays_for_what_was_streamed() {
+        let temp = crate::db::testing::TempDb::new();
+        let db = Arc::new(temp.reopen());
+        let api_base = model_streaming(vec![content_line(&"x".repeat(400))]).await;
+        let client = capped_client_at(api_base, crate::spend::testing::cap(db.clone(), 50.0));
+        let tokens = user_tokens(db.clone());
+        let messages = [ChatMessage::user("hi")];
+        let input_bytes = client.body(&messages, &[], Some(&tokens)).to_string().len();
+        let input_tokens = (input_bytes / ESTIMATED_BYTES_PER_TOKEN) as u64;
+
+        let err = client
+            .chat(&messages, &[], Some(&tokens))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.to_string(), UNFINISHED_REPLY_MESSAGE);
+        let used = db
+            .day_tokens("alice", crate::daily_limits::testing::DAY)
+            .unwrap();
+        assert_eq!(used as u64, input_tokens + FOUR_HUNDRED_BYTES_AS_TOKENS);
+        let spent = db.month_spend(crate::spend::testing::MONTH).unwrap();
+        let expected = (input_tokens as f64 * 0.15 + 100.0 * 0.60) / 1_000_000.0;
+        assert!((spent - expected).abs() < CLOSE_ENOUGH, "charged {spent}");
+    }
+
+    #[test]
+    fn a_call_dropped_midway_pays_for_what_was_streamed() {
+        let temp = crate::db::testing::TempDb::new();
+        let db = Arc::new(temp.reopen());
+        let cap = crate::spend::testing::cap(db.clone(), 50.0);
+        let client = capped_client(cap.clone());
+        let spend_charge = cap
+            .charge_estimate(crate::spend::testing::MODEL, 1_000)
+            .unwrap();
+        let mut call = ChargedCall {
+            client: &client,
+            user_tokens: None,
+            token_charge: None,
+            spend_charge: Some(spend_charge),
+            estimated_input_tokens: 1_000,
+            reply: StreamAccumulator::default(),
+        };
+        assert!(call.reply.push(&content_line(&"x".repeat(400))).unwrap());
+
+        drop(call);
+
+        let spent = db.month_spend(crate::spend::testing::MONTH).unwrap();
+        assert!(
+            (spent - 210.0 / 1_000_000.0).abs() < CLOSE_ENOUGH,
+            "charged {spent}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finish_reason_completes_a_reply_without_a_done_line() {
+        let api_base = model_streaming(vec![
+            content_line("hi"),
+            r#"data: {"choices":[{"index":0,"finish_reason":"stop","delta":{}}]}"#.into(),
+        ])
+        .await;
+        let temp = crate::db::testing::TempDb::new();
+        let cap = crate::spend::testing::cap(Arc::new(temp.reopen()), 50.0);
+
+        let turn = capped_client_at(api_base, cap)
+            .chat(&[ChatMessage::user("hi")], &[], None)
+            .await
+            .unwrap();
+
+        assert_eq!(turn.text.as_deref(), Some("hi"));
+    }
+
     // bedrock's openai endpoint sends usage in its own chunk after finish_reason
     #[test]
     fn the_usage_chunk_before_done_is_kept() {
@@ -540,11 +703,11 @@ mod tests {
             }
         }
         assert_eq!(
-            accumulator.usage(),
-            Some(Usage {
+            accumulator.usage_or_estimate(1),
+            Usage {
                 prompt_tokens: 1200,
                 completion_tokens: 34,
-            })
+            }
         );
         assert_eq!(accumulator.finish().text.as_deref(), Some("hi"));
     }
@@ -629,7 +792,7 @@ mod tests {
 
     /// hitting SIBYL_MAX_TOKENS mid-answer stops the stream with finish_reason
     /// "length". the half-written answer is still an answer, not a failure, so the
-    /// loop carries on with it.
+    /// loop carries on with it, and the notice says it is not the whole one.
     #[test]
     fn a_truncated_answer_is_content_not_an_error() {
         let turn = accumulate(&[
@@ -642,7 +805,10 @@ mod tests {
         .expect("a truncated answer must still parse");
         assert_eq!(
             turn.text.as_deref(),
-            Some("The rainfall dataset covers every county from 19")
+            Some(
+                "The rainfall dataset covers every county from 19\n\n\
+                 [This reply was cut off at the model's length limit.]"
+            )
         );
         assert!(turn.tool_calls.is_empty());
     }
@@ -659,6 +825,7 @@ mod tests {
         .expect("a truncated tool call must still parse");
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].function.arguments, r#"{"ci"#);
+        assert_eq!(turn.text.as_deref(), Some(CUT_REPLY_NOTICE));
     }
 
     /// a thinking model can burn its whole budget before writing any content
@@ -671,7 +838,13 @@ mod tests {
             "data: [DONE]",
         ])
         .expect("accumulates");
-        assert_eq!(turn.text.as_deref(), Some("Thinking Process: analyze"));
+        assert_eq!(
+            turn.text.as_deref(),
+            Some(
+                "Thinking Process: analyze\n\n\
+                 [This reply was cut off at the model's length limit.]"
+            )
+        );
     }
 
     /// the cloud dialect: no reasoning field, whole tool call in one delta

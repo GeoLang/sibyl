@@ -26,12 +26,12 @@ In the GeoLang platform the executor is [geolang](https://github.com/GeoLang/geo
 | `SIBYL_TOOL_TIMEOUT_SECS` | `600` | per tool call |
 | `SIBYL_MAX_MODEL_CALLS` | `30` | model calls per run |
 | `SIBYL_RUN_BUDGET_SECS` | `900` | wall clock per run |
-| `SIBYL_MAX_TOKENS` | unset | `max_tokens` per request, mainly for thinking models on small context windows, which otherwise think until the context runs out |
+| `SIBYL_MAX_TOKENS` | unset | `max_tokens` per request, mainly for thinking models on small context windows, which otherwise think until the context runs out. A reply cut off by it ends with a notice |
 | `SIBYL_MONTHLY_SPEND_LIMIT_USD` | unset | model calls are refused once this many dollars are spent in a UTC month, counted in `SIBYL_DB_PATH`. Needs `SIBYL_MODEL_PRICES` |
 | `SIBYL_MODEL_PRICES` | unset | `model=input/output` in USD per million tokens, comma separated, e.g. `openai.gpt-oss-120b=0.15/0.60`. With the limit set, a model missing here is refused |
 | `SIBYL_LOCKED_PROFILE` | unset | a profile id, e.g. `cloud:openai.gpt-oss-120b`. Every run uses it, `PUT /model` and `PUT /model/default` answer 409, and startup fails when it names no available profile |
 | `SIBYL_RUNS_PER_USER_PER_DAY` | unset | runs one platform user may start per UTC day, counted in `SIBYL_DB_PATH`. Needs `PLATFORM_JWT_SECRET` |
-| `SIBYL_TOKENS_PER_USER_PER_DAY` | unset | prompt plus completion tokens one platform user may spend per UTC day, as the model reports them, counted in `SIBYL_DB_PATH`. Needs `PLATFORM_JWT_SECRET` |
+| `SIBYL_TOKENS_PER_USER_PER_DAY` | unset | prompt plus completion tokens one platform user may spend per UTC day, as the model reports them, counted in `SIBYL_DB_PATH`. A call that was stopped has no report and counts its streamed bytes over four. Needs `PLATFORM_JWT_SECRET` |
 | `SIBYL_RUNS_PER_ADMIN_PER_DAY` | the user value | the same limit for a bearer with the `admin` role, so an eval sweep can run past the user limit |
 | `SIBYL_TOKENS_PER_ADMIN_PER_DAY` | the user value | the same limit for a bearer with the `admin` role |
 | `SIBYL_TOKENS_PER_USER_PER_MONTH` | unset | prompt plus completion tokens one platform user may spend per UTC calendar month, summed from the daily totals in `SIBYL_DB_PATH`. A bearer with the `admin` role has no monthly cap. Set it so the number of platform users times it, at the model prices, stays under `SIBYL_MONTHLY_SPEND_LIMIT_USD`. Needs `PLATFORM_JWT_SECRET` |

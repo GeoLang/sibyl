@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Security
 
 - 2026-12-22: sibyl refuses to start when `PLATFORM_JWT_SECRET` is set but blank

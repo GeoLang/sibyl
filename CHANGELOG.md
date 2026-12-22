@@ -58,6 +58,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-21: **a chat stopped during a tool call can be used again.** The
+  stored call had no result, and the OpenAI API answers 400 to such a history.
+  Each unanswered call now gets an interrupted result when the history is read,
+  and a note stored between a call and its result is placed after the result.
 - 2026-12-17: a plan of about 30 steps opened no plan panel, so it could not be
   approved. Tool results over 20000 characters were cut before the viewer got
   them. Only the copy the model reads is cut now.

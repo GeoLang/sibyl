@@ -194,12 +194,60 @@ impl RepeatGuard {
     }
 }
 
-fn to_chat_message(stored: &StoredMessage) -> ChatMessage {
-    let tool_calls = stored
+const INTERRUPTED_TOOL_RESULT: &str = "ERROR: this call was interrupted before it returned.";
+
+fn answer_every_tool_call(history: Vec<StoredMessage>) -> Vec<StoredMessage> {
+    let mut answered = Vec::with_capacity(history.len());
+    let mut remaining = history.into_iter().peekable();
+    while let Some(message) = remaining.next() {
+        // openai refuses a tool result with no assistant message that called it
+        if message.role == "tool" {
+            continue;
+        }
+        let calls = stored_tool_calls(&message).unwrap_or_default();
+        let assistant_id = message.id;
+        answered.push(message);
+        if calls.is_empty() {
+            continue;
+        }
+        let mut results = Vec::new();
+        let mut notes = Vec::new();
+        while let Some(next) = remaining.next_if(|next| next.role != "assistant") {
+            if next.role == "tool" {
+                results.push(next);
+            } else {
+                notes.push(next);
+            }
+        }
+        for call in calls {
+            let result = results
+                .iter()
+                .position(|result| result.tool_call_id.as_deref() == Some(call.id.as_str()))
+                .map(|position| results.remove(position));
+            answered.push(result.unwrap_or_else(|| StoredMessage {
+                id: assistant_id,
+                role: "tool".into(),
+                content: Some(INTERRUPTED_TOOL_RESULT.into()),
+                tool_calls: None,
+                tool_call_id: Some(call.id),
+                name: Some(call.function.name),
+            }));
+        }
+        answered.extend(notes);
+    }
+    answered
+}
+
+fn stored_tool_calls(stored: &StoredMessage) -> Option<Vec<ToolCall>> {
+    stored
         .tool_calls
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Vec<ToolCall>>(raw).ok())
-        .filter(|calls| !calls.is_empty());
+        .filter(|calls| !calls.is_empty())
+}
+
+fn to_chat_message(stored: &StoredMessage) -> ChatMessage {
+    let tool_calls = stored_tool_calls(stored);
     ChatMessage {
         role: stored.role.clone(),
         content: stored.content.clone(),
@@ -277,7 +325,9 @@ where
     let session = db
         .session_row(session_id)?
         .context("session disappeared mid run")?;
-    let history = db.messages_after(session_id, session.summary_watermark)?;
+    let stored = db.messages_after(session_id, session.summary_watermark)?;
+    let window_full = stored.len() >= MAX_LOADED_HISTORY_MESSAGES;
+    let history = answer_every_tool_call(stored);
     let memories = crate::memory::context_block(db, session_id);
     let memories = memories.as_deref();
     let messages = build_request(
@@ -287,7 +337,6 @@ where
         &history,
     );
 
-    let window_full = history.len() >= MAX_LOADED_HISTORY_MESSAGES;
     if !window_full && estimated_tokens(&messages) <= SUMMARIZE_THRESHOLD_TOKENS {
         return Ok(messages);
     }
@@ -304,7 +353,12 @@ where
                 Some(previous) if !previous.trim().is_empty() => format!("{previous}\n{fresh}"),
                 _ => fresh,
             };
-            let watermark = older.last().map_or(session.summary_watermark, |msg| msg.id);
+            let first_kept = keep.iter().map(|message| message.id).min();
+            let last_older = older.iter().map(|message| message.id).max();
+            let watermark = first_kept
+                .map(|id| id - 1)
+                .or(last_older)
+                .unwrap_or(session.summary_watermark);
             db.set_summary(session_id, &merged, watermark)?;
             Ok(build_request(system_prompt, memories, Some(&merged), keep))
         }
@@ -1743,11 +1797,123 @@ mod tests {
         assert!(!system_a.contains("Porto"));
     }
 
+    fn append_tool_calls(db: &Db, session_id: &str, ids: &[&str]) {
+        let calls: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "function": {"name": "search", "arguments": "{}"}}))
+            .collect();
+        let calls = serde_json::to_string(&calls).unwrap();
+        db.append_message(session_id, &NewMessage::assistant(None, Some(calls)))
+            .unwrap();
+    }
+
+    fn append_tool_result(db: &Db, session_id: &str, id: &str) {
+        db.append_message(
+            session_id,
+            &NewMessage::tool(id.into(), "search".into(), format!("result of {id}")),
+        )
+        .unwrap();
+    }
+
+    fn roles_and_contents(messages: &[ChatMessage]) -> Vec<(&str, &str)> {
+        messages[1..]
+            .iter()
+            .map(|message| {
+                (
+                    message.role.as_str(),
+                    message.content.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_during_a_tool_call_leaves_every_call_answered() {
+        let temp = TempDb::new();
+        let session = temp.db.create_session("chat", None).unwrap();
+        append_tool_calls(&temp.db, &session.id, &["c1", "c2"]);
+        append_tool_result(&temp.db, &session.id, "c1");
+        temp.db
+            .append_message(&session.id, &NewMessage::user("try again"))
+            .unwrap();
+
+        let messages = assemble(&temp.db, &session.id, "be useful", |_older| async move {
+            unreachable!("history is too short to summarize")
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            roles_and_contents(&messages),
+            [
+                ("assistant", ""),
+                ("tool", "result of c1"),
+                ("tool", INTERRUPTED_TOOL_RESULT),
+                ("user", "try again"),
+            ]
+        );
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("c2"));
+    }
+
+    #[tokio::test]
+    async fn a_note_stored_during_a_tool_call_follows_its_result() {
+        let temp = TempDb::new();
+        let session = temp.db.create_session("chat", None).unwrap();
+        append_tool_calls(&temp.db, &session.id, &["c1"]);
+        temp.db
+            .append_message(&session.id, &NewMessage::user("uploaded roads.gpkg"))
+            .unwrap();
+        append_tool_result(&temp.db, &session.id, "c1");
+
+        let messages = assemble(&temp.db, &session.id, "be useful", |_older| async move {
+            unreachable!("history is too short to summarize")
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            roles_and_contents(&messages),
+            [
+                ("assistant", ""),
+                ("tool", "result of c1"),
+                ("user", "uploaded roads.gpkg"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_moved_past_its_result_survives_the_summary() {
+        let temp = TempDb::new();
+        let session = temp.db.create_session("chat", None).unwrap();
+        seed_overflow(&temp.db, &session.id, 40);
+        append_tool_calls(&temp.db, &session.id, &["c1"]);
+        temp.db
+            .append_message(&session.id, &NewMessage::user("uploaded roads.gpkg"))
+            .unwrap();
+        append_tool_result(&temp.db, &session.id, "c1");
+        // the kept window starts at the note, after the call and its result
+        seed_overflow(&temp.db, &session.id, KEEP_RECENT_MESSAGES - 1);
+
+        for _ in 0..2 {
+            let messages = assemble(&temp.db, &session.id, "be useful", |_older| async move {
+                Ok("canned".to_string())
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                roles_and_contents(&messages)[0],
+                ("user", "uploaded roads.gpkg")
+            );
+            assert!(messages[1..].iter().all(|message| message.role != "tool"));
+        }
+    }
+
     #[tokio::test]
     async fn the_kept_window_never_starts_with_an_orphan_tool_result() {
         let temp = TempDb::new();
         let session = temp.db.create_session("chat", None).unwrap();
-        seed_overflow(&temp.db, &session.id, 40);
+        seed_overflow(&temp.db, &session.id, 39);
+        append_tool_calls(&temp.db, &session.id, &["c1"]);
         // the boundary lands on this tool result, whose assistant message gets summarized away
         temp.db
             .append_message(

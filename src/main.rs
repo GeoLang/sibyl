@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
         .init();
 
     let auth = Auth::new(
-        env_var(auth::SECRET_ENV),
+        std::env::var(auth::SECRET_ENV).ok(),
         auth::truthy(env_var(auth::UNAUTHENTICATED_ENV)),
     )?;
     if auth.unauthenticated() {

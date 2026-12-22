@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use platform_auth::{TokenAuthority, verify_token};
+use platform_auth::{TokenAuthority, check_signing_secret, verify_token};
 use serde_json::json;
 
 pub const SECRET_ENV: &str = "PLATFORM_JWT_SECRET";
@@ -71,7 +71,11 @@ impl std::fmt::Debug for Auth {
 impl Auth {
     pub fn new(secret: Option<String>, allow_unauthenticated: bool) -> Result<Self> {
         match secret {
-            Some(secret) => Ok(Self::Platform(secret)),
+            Some(secret) => {
+                let secret = secret.trim();
+                check_signing_secret(SECRET_ENV, secret)?;
+                Ok(Self::Platform(secret.to_string()))
+            }
             None if allow_unauthenticated => Ok(Self::Unauthenticated),
             None => bail!(
                 "{SECRET_ENV} is not set. Set it to the shared platform secret, or set \
@@ -207,6 +211,29 @@ mod tests {
         assert!(err.contains(UNAUTHENTICATED_ENV), "{err}");
         assert!(Auth::new(None, true).unwrap().unauthenticated());
         assert!(!platform().unauthenticated());
+    }
+
+    #[test]
+    fn a_blank_or_short_secret_is_a_startup_error_even_when_waived() {
+        for allow_unauthenticated in [false, true] {
+            let refusal = |secret: &str| {
+                Auth::new(Some(secret.into()), allow_unauthenticated)
+                    .unwrap_err()
+                    .to_string()
+            };
+            for blank in ["", " ".repeat(32).as_str()] {
+                assert_eq!(
+                    refusal(blank),
+                    "PLATFORM_JWT_SECRET is empty or only whitespace"
+                );
+            }
+            assert_eq!(
+                refusal(&"s".repeat(31)),
+                "PLATFORM_JWT_SECRET is 31 bytes, need at least 32"
+            );
+            let accepted = Auth::new(Some("s".repeat(32)), allow_unauthenticated).unwrap();
+            assert!(!accepted.unauthenticated());
+        }
     }
 
     #[test]

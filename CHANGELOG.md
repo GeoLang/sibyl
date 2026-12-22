@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- 2026-12-22: sibyl refuses to start when `PLATFORM_JWT_SECRET` is set but blank
+  or under 32 bytes, with or without `SIBYL_ALLOW_UNAUTHENTICATED`. A short one
+  was accepted, and a blank one counted as unset.
 - 2026-12-17: **crates with security advisories are updated**, among them
   rustls, which model calls use, and the bundled SQLite. CI now fails on a new
   advisory. Building needs Rust 1.89.

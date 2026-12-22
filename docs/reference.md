@@ -11,7 +11,7 @@ In the GeoLang platform the executor is [geolang](https://github.com/GeoLang/geo
 | var | default | notes |
 | --- | --- | --- |
 | `SIBYL_CLOUD_API_KEY` | unset | bearer for the cloud server, see below |
-| `PLATFORM_JWT_SECRET` | required | shared HS256 platform secret, see below |
+| `PLATFORM_JWT_SECRET` | required | shared HS256 platform secret, at least 32 bytes, see below |
 | `SIBYL_ALLOW_UNAUTHENTICATED` | unset | `1`/`true`/`yes`/`on` starts without the secret and leaves every session unowned |
 | `SIBYL_HOST` | `0.0.0.0` | |
 | `SIBYL_PORT` | `8090` | |
@@ -84,7 +84,7 @@ docker build -t sibyl .
 docker run -p 8090:8090 -e PLATFORM_JWT_SECRET=... -e SIBYL_CLOUD_API_KEY=... -v sibyl-data:/data sibyl
 ```
 
-Startup fails unless `PLATFORM_JWT_SECRET` or `SIBYL_ALLOW_UNAUTHENTICATED=1` is set.
+Startup fails unless `PLATFORM_JWT_SECRET` or `SIBYL_ALLOW_UNAUTHENTICATED=1` is set. A `PLATFORM_JWT_SECRET` that is set but blank or under 32 bytes fails it in both cases.
 
 ## Local model
 

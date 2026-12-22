@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- 2026-12-22: **a temporary model failure no longer ends the run.** A model
+  call is sent again after a failed connection, a 408, 429 or 5xx answer, an
+  error event in the stream or a stream that stops early. There are up to three
+  retries, with random waits of up to 1, 2 and 4 seconds on top of a
+  `Retry-After` of at most 30 seconds. A 400, 401 or 403, a spent provider
+  account and sibyl's own spend and token limits still end the run at once.
+
 ## [0.2.0] - 2026-12-22
 
 ### Security

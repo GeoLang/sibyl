@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::time::Instant;
 use tokio_stream::StreamExt;
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::daily_limits::{TokenCharge, UserTokens};
+use crate::model_failure::ModelFailure;
 use crate::spend::{Charge, SpendCap};
 
 const ESTIMATED_BYTES_PER_TOKEN: usize = 4;
@@ -176,7 +178,7 @@ pub struct StreamAccumulator {
 
 impl StreamAccumulator {
     /// feeds one raw sse line, returning false once the stream says it is done
-    pub fn push(&mut self, line: &str) -> Result<bool> {
+    pub fn push(&mut self, line: &str) -> Result<bool, ModelFailure> {
         let Some(data) = line.trim_end().strip_prefix("data:") else {
             // blank separators and comment lines carry nothing
             return Ok(true);
@@ -188,11 +190,7 @@ impl StreamAccumulator {
         let chunk: StreamChunk =
             serde_json::from_str(data).context("decoding a chat completions chunk")?;
         if let Some(error) = chunk.error {
-            let detail = error
-                .get("message")
-                .and_then(Value::as_str)
-                .map_or_else(|| error.to_string(), str::to_string);
-            bail!("model stream failed: {detail}");
+            return Err(ModelFailure::stream_event(&error));
         }
         if chunk.usage.is_some() {
             self.usage = chunk.usage;
@@ -219,7 +217,9 @@ impl StreamAccumulator {
                 .index
                 .unwrap_or_else(|| self.calls.len().saturating_sub(1));
             if index >= MAX_STREAM_TOOL_CALLS {
-                bail!("model streamed more than {MAX_STREAM_TOOL_CALLS} tool calls");
+                return Err(anyhow!(
+                    "model streamed more than {MAX_STREAM_TOOL_CALLS} tool calls"
+                ));
             }
             if self.calls.len() <= index {
                 self.calls.resize_with(index + 1, PartialCall::default);
@@ -385,8 +385,59 @@ impl Client {
         messages: &[ChatMessage],
         tools: &[Value],
         user_tokens: Option<&UserTokens>,
+        run_deadline: Instant,
     ) -> Result<Turn> {
         let body = self.body(messages, tools, user_tokens);
+        let mut retries = 0;
+        let mut unanswered: Option<ChargedCall> = None;
+        loop {
+            let mut request = self
+                .http
+                .post(format!("{}/chat/completions", self.api_base))
+                .json(&body);
+            if let Some(key) = &self.api_key {
+                request = request.bearer_auth(key);
+            }
+            if retries > 0 {
+                request = request.timeout(run_deadline.saturating_duration_since(Instant::now()));
+            }
+            // a request the server refused used no tokens, so its charge pays for the retry
+            let mut call = match unanswered.take() {
+                Some(call) => call,
+                None => self.charged_call(&body, user_tokens)?,
+            };
+            let failure = match self.open_stream(request).await {
+                Ok(response) => {
+                    let read = read_reply(response, &mut call.reply).await;
+                    call.settle()?;
+                    match read {
+                        Ok(()) => return Ok(std::mem::take(&mut call.reply).finish()),
+                        Err(failure) => failure,
+                    }
+                }
+                Err(failure) => {
+                    unanswered = Some(call);
+                    failure
+                }
+            };
+            let Some(wait) = failure.wait_before_retry(retries, run_deadline) else {
+                return Err(failure.error);
+            };
+            retries += 1;
+            warn!(
+                "model call failed, retry {retries} in {:.1}s: {:#}",
+                wait.as_secs_f64(),
+                failure.error
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    fn charged_call<'a>(
+        &'a self,
+        body: &Value,
+        user_tokens: Option<&'a UserTokens>,
+    ) -> Result<ChargedCall<'a>> {
         let estimated_input_tokens = (body.to_string().len() / ESTIMATED_BYTES_PER_TOKEN) as u64;
         // a refused user must not add to the shared spend
         let token_charge = user_tokens
@@ -397,28 +448,32 @@ impl Client {
             .as_ref()
             .map(|cap| cap.charge_estimate(&self.model, estimated_input_tokens))
             .transpose()?;
-        let mut call = ChargedCall {
+        Ok(ChargedCall {
             client: self,
             user_tokens,
             token_charge,
             spend_charge,
             estimated_input_tokens,
             reply: StreamAccumulator::default(),
-        };
-        let mut request = self
-            .http
-            .post(format!("{}/chat/completions", self.api_base))
-            .json(&body);
-        if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
+        })
+    }
+
+    async fn open_stream(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ModelFailure> {
+        let response = request.send().await.map_err(|err| {
+            ModelFailure::transport(err, |err| {
+                anyhow!(explain_transport(&err, self.api_key.is_none()))
+            })
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
         }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(err) => bail!("{}", explain_transport(&err, self.api_key.is_none())),
-        };
-        read_reply(response, &mut call.reply).await?;
-        call.settle()?;
-        Ok(std::mem::take(&mut call.reply).finish())
+        let headers = response.headers().clone();
+        let body = response.text().await.unwrap_or_default();
+        Err(ModelFailure::refused(status, &headers, &body))
     }
 
     fn body(
@@ -450,19 +505,21 @@ impl Client {
     }
 }
 
-async fn read_reply(response: reqwest::Response, reply: &mut StreamAccumulator) -> Result<()> {
-    let status = response.status();
-    if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        bail!("model returned {status}: {}", text.trim());
-    }
-
+async fn read_reply(
+    response: reqwest::Response,
+    reply: &mut StreamAccumulator,
+) -> Result<(), ModelFailure> {
     let mut stream = std::pin::pin!(response.bytes_stream());
     let mut buffer: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        buffer.extend_from_slice(&chunk.context("reading the model stream")?);
+        let chunk = chunk.map_err(|err| {
+            ModelFailure::transport(err, |err| {
+                anyhow::Error::from(err).context("reading the model stream")
+            })
+        })?;
+        buffer.extend_from_slice(&chunk);
         if buffer.len() > MAX_STREAM_LINE_BYTES {
-            bail!("model streamed an oversized line");
+            return Err(anyhow!("model streamed an oversized line").into());
         }
         while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = buffer.drain(..=end).collect();
@@ -473,7 +530,7 @@ async fn read_reply(response: reqwest::Response, reply: &mut StreamAccumulator) 
         }
     }
     if reply.finish_reason.is_none() {
-        bail!(UNFINISHED_REPLY_MESSAGE);
+        return Err(ModelFailure::temporary(anyhow!(UNFINISHED_REPLY_MESSAGE)));
     }
     Ok(())
 }
@@ -492,6 +549,10 @@ mod tests {
             thinking,
             None,
         )
+    }
+
+    fn no_retry() -> Instant {
+        Instant::now()
     }
 
     fn capped_client(cap: Arc<SpendCap>) -> Client {
@@ -526,7 +587,7 @@ mod tests {
         let db = Arc::new(temp.reopen());
         db.add_spend(crate::spend::testing::MONTH, 50.0).unwrap();
         let err = capped_client(crate::spend::testing::cap(db, 50.0))
-            .chat(&[ChatMessage::user("hi")], &[], None)
+            .chat(&[ChatMessage::user("hi")], &[], None, no_retry())
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), crate::spend::SPENT_MESSAGE);
@@ -539,7 +600,7 @@ mod tests {
         let cap = crate::spend::testing::cap(db.clone(), 50.0);
         let prompt = "x".repeat(4_000_000);
         capped_client(cap)
-            .chat(&[ChatMessage::user(prompt)], &[], None)
+            .chat(&[ChatMessage::user(prompt)], &[], None, no_retry())
             .await
             .unwrap_err();
         let spent = db.month_spend(crate::spend::testing::MONTH).unwrap();
@@ -567,7 +628,12 @@ mod tests {
         db.add_tokens("alice", crate::daily_limits::testing::DAY, 2_000_000)
             .unwrap();
         let err = client(false)
-            .chat(&[ChatMessage::user("hi")], &[], Some(&user_tokens(db)))
+            .chat(
+                &[ChatMessage::user("hi")],
+                &[],
+                Some(&user_tokens(db)),
+                no_retry(),
+            )
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), crate::daily_limits::TOKENS_USED_MESSAGE);
@@ -583,6 +649,7 @@ mod tests {
                 &[ChatMessage::user(prompt)],
                 &[],
                 Some(&user_tokens(db.clone())),
+                no_retry(),
             )
             .await
             .unwrap_err();
@@ -628,7 +695,7 @@ mod tests {
         let input_tokens = (input_bytes / ESTIMATED_BYTES_PER_TOKEN) as u64;
 
         let err = client
-            .chat(&messages, &[], Some(&tokens))
+            .chat(&messages, &[], Some(&tokens), no_retry())
             .await
             .unwrap_err();
 
@@ -681,7 +748,7 @@ mod tests {
         let cap = crate::spend::testing::cap(Arc::new(temp.reopen()), 50.0);
 
         let turn = capped_client_at(api_base, cap)
-            .chat(&[ChatMessage::user("hi")], &[], None)
+            .chat(&[ChatMessage::user("hi")], &[], None, no_retry())
             .await
             .unwrap();
 
@@ -734,7 +801,7 @@ mod tests {
     fn accumulate(lines: &[&str]) -> Result<Turn> {
         let mut accumulator = StreamAccumulator::default();
         for line in lines {
-            if !accumulator.push(line)? {
+            if !accumulator.push(line).map_err(|failure| failure.error)? {
                 break;
             }
         }

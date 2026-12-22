@@ -3,6 +3,9 @@ mod daily_limits;
 mod db;
 mod llm;
 mod memory;
+mod model_failure;
+#[cfg(test)]
+mod model_retry_tests;
 mod models;
 mod run;
 mod salvage;

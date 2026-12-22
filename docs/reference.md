@@ -223,6 +223,8 @@ Run events, one JSON object per line: `text`, `tool_call`, `tool_return`, `error
 
 Dropping the NDJSON connection cancels the run. sibyl requests completions with `stream: true` and accumulates them server side, so a dropped run also drops the in-flight request and the model server stops generating instead of finishing an answer nobody is waiting for. The loop checks for a departed client before each model call too, in case the disconnect lands between calls. The event shape is unchanged either way, sibyl does not forward partial tokens.
 
+A model call that fails for a temporary reason is sent again: a failed connection, a 408, 429 or 5xx answer, an error event in the stream, or a stream that stops before its finish reason. No part of a model reply is sent to the client before the whole reply has arrived, so a retry repeats nothing. There are at most three retries, with random waits of up to 1, 2 and 4 seconds. A `Retry-After` of up to 30 seconds is added to the wait, and a longer one ends the run. So does a wait that ends after `SIBYL_RUN_BUDGET_SECS`, and a retry still running then is cut off. Any other 4xx answer, a 429 for a spent provider account, a request that timed out and sibyl's own spend and token limits are never retried. Each attempt that streamed a reply is charged for its tokens. Attempts the server refused share one charge with the attempt after them.
+
 The tool manifest comes from `GET {GEOLANG_URL}/tools` and is cached for 60 seconds, tool calls go to `POST {GEOLANG_URL}/tools/{name}` with `{"args": {...}}` and read back `.result`.
 
 ## Session memory

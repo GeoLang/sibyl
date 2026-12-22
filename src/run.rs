@@ -463,12 +463,15 @@ async fn summarize_with_model(
     client: &Client,
     older: Vec<ChatMessage>,
     user_tokens: Option<&UserTokens>,
+    run_deadline: tokio::time::Instant,
 ) -> Result<String> {
     let messages = vec![
         ChatMessage::system(SUMMARY_INSTRUCTION),
         ChatMessage::user(flatten_for_summary(&older)),
     ];
-    let turn = client.chat(&messages, &[], user_tokens).await?;
+    let turn = client
+        .chat(&messages, &[], user_tokens, run_deadline)
+        .await?;
     turn.text
         .filter(|text| text != CUT_REPLY_NOTICE)
         .context("summarizer returned no text")
@@ -571,6 +574,7 @@ async fn agent_loop(
         Err(message) => return sink.fail(message).await,
     };
 
+    let run_deadline = tokio::time::Instant::now() + state.limits.budget;
     let cycle = Cycle {
         db: &state.db,
         session_id,
@@ -584,11 +588,15 @@ async fn agent_loop(
             |messages| {
                 let client = client.clone();
                 let tools = tools.clone();
-                async move { client.chat(&messages, &tools, user_tokens).await }
+                async move {
+                    client
+                        .chat(&messages, &tools, user_tokens, run_deadline)
+                        .await
+                }
             },
             |older| {
                 let client = client.clone();
-                async move { summarize_with_model(&client, older, user_tokens).await }
+                async move { summarize_with_model(&client, older, user_tokens, run_deadline).await }
             },
             |name, args| {
                 let catalog = state.catalog.clone();
@@ -1062,7 +1070,9 @@ mod tests {
             false,
             None,
         );
-        let err = summarize_with_model(&client, vec![ChatMessage::user("old")], Some(&tokens))
+        let run_deadline = tokio::time::Instant::now();
+        let older = vec![ChatMessage::user("old")];
+        let err = summarize_with_model(&client, older, Some(&tokens), run_deadline)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), crate::daily_limits::TOKENS_USED_MESSAGE);

@@ -227,6 +227,10 @@ A model call that fails for a temporary reason is sent again: a failed connectio
 
 The tool manifest comes from `GET {GEOLANG_URL}/tools` and is cached for 60 seconds, tool calls go to `POST {GEOLANG_URL}/tools/{name}` with `{"args": {...}}` and read back `.result`.
 
+## How long sessions are kept
+
+A session is deleted 90 days after its newest message, or 90 days after it was created if it has none, with its messages, summary and saved facts. This includes the active session. It happens at startup and once a day. Afterwards the `/sessions/{id}` routes answer 404 for that id, a run naming it as `thread_id` starts a new session under the same id with no history, and a run with no `thread_id` gets a new active session. The daily token counts and the monthly spend are kept.
+
 ## Session memory
 
 Beside the manifest, sibyl offers two tools of its own and runs them itself rather than sending them to the executor. `save_memory` stores one short fact against the session, `forget_memory` deletes the stored facts containing a given string. Up to 50 of a session's facts are appended to the system prompt on every later turn of that session, so recall costs no tool call. Facts do not cross sessions.

@@ -300,6 +300,19 @@ impl Db {
         Ok(deleted > 0)
     }
 
+    pub fn delete_sessions_idle_since(&self, cutoff: OffsetDateTime) -> Result<usize> {
+        let deleted = self.conn().execute(
+            "DELETE FROM sessions WHERE COALESCE(
+                (SELECT messages.created_at FROM messages
+                 WHERE messages.session_id = sessions.id
+                 ORDER BY messages.id DESC LIMIT 1),
+                sessions.created_at
+             ) < ?1",
+            params![cutoff.format(&Rfc3339)?],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn append_message(&self, session_id: &str, msg: &NewMessage) -> Result<i64> {
         let conn = self.conn();
         conn.execute(
@@ -568,7 +581,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
 
 #[cfg(test)]
 pub mod testing {
-    use super::Db;
+    use super::{Db, OffsetDateTime, Rfc3339, params};
     use std::path::PathBuf;
 
     /// temp sqlite file removed when the test ends
@@ -584,6 +597,22 @@ pub mod testing {
                 .join(format!("{}.db", uuid::Uuid::new_v4()));
             let db = Db::open(&path).expect("opening temp db");
             Self { db, path }
+        }
+
+        pub fn date_session(&self, session_id: &str, at: OffsetDateTime) {
+            let dated = self.db.conn().execute(
+                "UPDATE sessions SET created_at = ?2 WHERE id = ?1",
+                params![session_id, at.format(&Rfc3339).unwrap()],
+            );
+            assert_eq!(dated.unwrap(), 1);
+        }
+
+        pub fn date_messages(&self, session_id: &str, at: OffsetDateTime) {
+            let dated = self.db.conn().execute(
+                "UPDATE messages SET created_at = ?2 WHERE session_id = ?1",
+                params![session_id, at.format(&Rfc3339).unwrap()],
+            );
+            assert!(dated.unwrap() > 0);
         }
 
         /// opens the same file again, standing in for a restart

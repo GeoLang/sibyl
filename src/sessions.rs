@@ -1,13 +1,18 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use tracing::{info, warn};
 
 use crate::AppState;
 use crate::auth::{self, AuthError};
-use crate::db::{NewMessage, Session};
+use crate::db::{Db, NewMessage, Session};
 
 pub struct ApiError(StatusCode, String);
 
@@ -153,20 +158,44 @@ pub async fn add_message(
     Ok(StatusCode::NO_CONTENT)
 }
 
+const SESSION_RETENTION: time::Duration = time::Duration::days(90);
+
+pub fn delete_expired(db: &Db, now: OffsetDateTime) -> anyhow::Result<()> {
+    let deleted = db.delete_sessions_idle_since(now - SESSION_RETENTION)?;
+    if deleted > 0 {
+        info!(
+            "deleted {deleted} sessions with no message in {} days",
+            SESSION_RETENTION.whole_days()
+        );
+    }
+    Ok(())
+}
+
+pub async fn delete_expired_daily(db: Arc<Db>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        if let Err(err) = delete_expired(&db, OffsetDateTime::now_utc()) {
+            warn!("could not delete expired sessions: {err:#}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::auth::Auth;
     use crate::auth::testing::{SECRET, token_for};
-    use crate::db::Db;
     use crate::db::testing::TempDb;
+    use crate::db::{Db, NewMessage};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use serde_json::Value;
     use std::sync::Arc;
+    use std::time::Duration;
+    use time::OffsetDateTime;
     use tower::ServiceExt;
 
     struct Harness {
-        _temp: TempDb,
+        temp: TempDb,
         db: Arc<Db>,
         router: axum::Router,
     }
@@ -176,11 +205,7 @@ mod tests {
             let temp = TempDb::new();
             let db = Arc::new(temp.reopen());
             let router = crate::router(crate::testing::state(db.clone(), auth));
-            Self {
-                _temp: temp,
-                db,
-                router,
-            }
+            Self { temp, db, router }
         }
 
         async fn send(&self, request: Request<Body>) -> (StatusCode, Value) {
@@ -298,6 +323,109 @@ mod tests {
             harness.db.messages_after(&mine.id, 0).unwrap().is_empty(),
             "a foreign message reached the session"
         );
+    }
+
+    #[test]
+    fn a_session_expires_90_days_after_its_newest_message() {
+        let temp = TempDb::new();
+        let now = OffsetDateTime::now_utc();
+        let days_ago = |days: i64| now - time::Duration::days(days);
+        let session = |name: &str, created: i64, message: Option<i64>| {
+            let id = temp.db.create_session(name, Some("alice")).unwrap().id;
+            if let Some(message) = message {
+                temp.db
+                    .append_message(&id, &NewMessage::user("hi"))
+                    .unwrap();
+                temp.date_messages(&id, days_ago(message));
+            }
+            temp.date_session(&id, days_ago(created));
+        };
+        session("quiet", 200, Some(91));
+        session("empty", 91, None);
+        session("old but used", 200, Some(89));
+        session("new and empty", 89, None);
+
+        super::delete_expired(&temp.db, now).unwrap();
+
+        let mut left: Vec<String> = temp
+            .db
+            .list_sessions(Some("alice"))
+            .unwrap()
+            .into_iter()
+            .map(|session| session.name)
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["new and empty", "old but used"]);
+    }
+
+    #[test]
+    fn an_expired_session_takes_its_messages_and_memories_but_no_usage() {
+        let temp = TempDb::new();
+        let now = OffsetDateTime::now_utc();
+        let id = temp.db.create_session("old", Some("alice")).unwrap().id;
+        temp.db
+            .append_message(&id, &NewMessage::user("hi"))
+            .unwrap();
+        temp.db.add_memory(&id, "a fact").unwrap();
+        temp.db.add_tokens("alice", "2020-01-01", 7).unwrap();
+        temp.db.add_spend("2020-01", 1.5).unwrap();
+        temp.date_messages(&id, now - time::Duration::days(91));
+
+        super::delete_expired(&temp.db, now).unwrap();
+
+        assert!(temp.db.session_row(&id).unwrap().is_none());
+        assert!(temp.db.messages_after(&id, 0).unwrap().is_empty());
+        assert!(temp.db.list_memories(&id, 50).unwrap().is_empty());
+        assert_eq!(temp.db.day_tokens("alice", "2020-01-01").unwrap(), 7);
+        assert_eq!(temp.db.month_spend("2020-01").unwrap(), 1.5);
+    }
+
+    #[tokio::test]
+    async fn an_expired_active_session_is_a_404_and_no_longer_listed() {
+        let harness = gated();
+        let alice = token_for("alice");
+        let old = harness.db.create_session("old", Some("alice")).unwrap();
+        harness.temp.date_session(
+            &old.id,
+            OffsetDateTime::now_utc() - time::Duration::days(91),
+        );
+
+        super::delete_expired(&harness.db, OffsetDateTime::now_utc()).unwrap();
+
+        let (_, listed) = harness
+            .send(request("GET", "/sessions", Some(&alice), None))
+            .await;
+        assert_eq!(listed, serde_json::json!([]));
+        for (method, path, body) in [
+            ("POST", "activate", None),
+            ("POST", "messages", Some(r#"{"content":"hello"}"#)),
+        ] {
+            let path = format!("/sessions/{}/{path}", old.id);
+            let (status, body) = harness
+                .send(request(method, &path, Some(&alice), body))
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_sessions_are_deleted_every_day() {
+        let harness = gated();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let sweeps = tokio::spawn(super::delete_expired_daily(harness.db.clone()));
+        tokio::time::sleep(day / 2).await;
+        for name in ["first day", "second day"] {
+            let id = harness.db.create_session(name, None).unwrap().id;
+            harness
+                .temp
+                .date_session(&id, OffsetDateTime::now_utc() - time::Duration::days(91));
+            assert!(harness.db.session_row(&id).unwrap().is_some());
+
+            tokio::time::sleep(day).await;
+
+            assert!(harness.db.session_row(&id).unwrap().is_none(), "{name}");
+        }
+        sweeps.abort();
     }
 
     #[tokio::test]

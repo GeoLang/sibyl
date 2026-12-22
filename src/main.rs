@@ -24,6 +24,7 @@ use axum::Json;
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -124,6 +125,8 @@ async fn main() -> Result<()> {
     let port: u16 = env_parsed("SIBYL_PORT", 8090)?;
     let db_path = PathBuf::from(env_or("SIBYL_DB_PATH", "/data/sibyl.db"));
     let db = Arc::new(Db::open(&db_path)?);
+    sessions::delete_expired(&db, OffsetDateTime::now_utc())?;
+    tokio::spawn(sessions::delete_expired_daily(db.clone()));
     let spend_cap = SpendCap::from_env(
         db.clone(),
         env_var(spend::LIMIT_ENV),

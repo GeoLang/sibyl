@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- 2026-12-22: **sessions are deleted 90 days after their newest message.**
+  Chats, tool results and saved facts were kept forever unless someone deleted
+  the session. The check runs at startup and once a day, and includes the active
+  session. Daily token counts and monthly spend are kept.
 - 2026-12-22: **a temporary model failure no longer ends the run.** A model
   call is sent again after a failed connection, a 408, 429 or 5xx answer, an
   error event in the stream or a stream that stops early. There are up to three

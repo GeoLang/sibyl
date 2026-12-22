@@ -25,4 +25,5 @@ uuid = { version = "1.24.0", features = ["v4"] }
 
 [dev-dependencies]
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1.53.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }

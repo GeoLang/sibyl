@@ -1089,6 +1089,24 @@ mod tests {
     }
 
     #[test]
+    fn a_run_after_its_session_expired_starts_with_no_history() {
+        let temp = TempDb::new();
+        let old = temp.db.create_session("old", Some("alice")).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        temp.date_session(&old.id, now - time::Duration::days(91));
+        crate::sessions::delete_expired(&temp.db, now).unwrap();
+
+        let unnamed = resolve_session(&temp.db, None, Some("alice")).unwrap();
+        assert_ne!(unnamed.id, old.id);
+        assert!(unnamed.active);
+
+        let named = resolve_session(&temp.db, Some(&old.id), Some("alice")).unwrap();
+        assert_eq!(named.id, old.id);
+        assert_eq!(named.subject.as_deref(), Some("alice"));
+        assert!(temp.db.messages_after(&named.id, 0).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_run_cannot_name_another_subjects_thread() {
         let temp = TempDb::new();
         let mine = temp.db.create_session("mine", Some("alice")).unwrap();

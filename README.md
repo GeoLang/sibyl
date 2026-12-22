@@ -27,4 +27,5 @@ See the [HTTP endpoints and event format](docs/reference.md#api).
 
 - [Environment variables and authentication](docs/reference.md#env)
 - [Docker setup](docs/reference.md#run) and [local model setup](docs/reference.md#local-model)
+- [How long sessions are kept](docs/reference.md#how-long-sessions-are-kept)
 - [Session memory](docs/reference.md#session-memory)

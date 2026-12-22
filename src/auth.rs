@@ -154,7 +154,7 @@ pub mod testing {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .expect("signing a test token")
     }
@@ -238,7 +238,7 @@ mod tests {
         let forged = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &serde_json::json!({ "sub": "user-1", "exp": 3_000_000_000i64 }),
-            &jsonwebtoken::EncodingKey::from_secret(b"another-secret-entirely-not-ours"),
+            &jsonwebtoken::EncodingKey::from_secret(b"another-secret-entirely-not-ours").unwrap(),
         )
         .unwrap();
         assert_eq!(auth.subject(Some(&forged)), Err(AuthError::Invalid));
@@ -258,7 +258,7 @@ mod tests {
         let anonymous = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &serde_json::json!({ "sub": "", "exp": 3_000_000_000i64 }),
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
         assert_eq!(auth.subject(Some(&anonymous)), Err(AuthError::Invalid));

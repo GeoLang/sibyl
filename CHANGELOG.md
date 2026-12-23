@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 - 2026-12-22: **sessions are deleted 90 days after their newest message.**
   Chats, tool results and saved facts were kept forever unless someone deleted
   the session. The check runs at startup and once a day, and includes the active
